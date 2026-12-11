@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+docs/agent-logs/
+docs/claude-logs/
+*.sqlite3
+*.sqlite3-*
+*.jsonl
