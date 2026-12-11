@@ -16,12 +16,15 @@ python3 manage.py install codex claude
 
 | Harness | 入口 | 配置目录 |
 | --- | --- | --- |
+| Google Antigravity CLI | `python3 manage.py install agy` | `~/.gemini/config/hooks.json` |
 | Codex CLI | `python3 manage.py install codex` | `$CODEX_HOME/hooks.json` 或 `~/.codex/hooks.json` |
 | Claude Code | `python3 manage.py install claude` | `$CLAUDE_CONFIG_DIR/settings.json` 或 `~/.claude/settings.json` |
 | Gemini CLI | `python3 manage.py install gemini` | `$GEMINI_CLI_HOME/.gemini/settings.json` 或 `~/.gemini/settings.json` |
 | 其他 Harness | [JSONL 接入指南](docs/event-protocol.md) | 由 Harness 的生命周期回调调用 |
 
 Claude Code 2.1.335+ 可用 `python3 manage.py install claude --claude-modern` 额外监听工具失败、轮次失败和中断事件。CLI 与 IDE 扩展共用配置且版本较旧时，使用默认安装命令。Gemini CLI 需要支持 `BeforeAgent` 和 `AfterAgent` 的版本。[Claude Code Hook 事件](https://code.claude.com/docs/en/hooks#hook-events) · [Gemini CLI Hook 文档](https://geminicli.com/docs/hooks/reference/)
+
+Antigravity CLI 安装后重新启动 `agy`，在会话里输入 `/hooks` 查看 `agent-session-logger`。新会话的日志存放在项目的 `docs/agent-logs/agy/`。本地适配器从 Hook 接收 `lastUserInput`，从 CLI 提供的 transcript 读取已确认的最终回复。若 transcript 缺少完整文本，该轮保留待确认状态。[Antigravity CLI Hook 文档](https://antigravity.google/docs/hooks/)
 
 可用 `--home` 指定独立账号的配置目录。
 
@@ -38,6 +41,7 @@ python3 manage.py install claude --home "$HOME/.claude-personal-pro"
 └── docs/agent-logs/
     ├── codex/2026-12-11-<session-id>.md
     ├── claude/2026-12-11-<session-id>.md
+    ├── agy/2026-12-11-<session-id>.md
     └── gemini/2026-12-11-<session-id>.md
 ```
 
@@ -49,7 +53,7 @@ python3 manage.py install claude --home "$HOME/.claude-personal-pro"
 ## 管理
 
 ```sh
-python3 manage.py status codex claude gemini
+python3 manage.py status agy codex claude gemini
 python3 manage.py disable codex
 python3 manage.py uninstall claude
 ```
@@ -70,13 +74,14 @@ Codex 和较新的 Claude 会提供轮次 ID，可准确关联同一会话内并
 python3 -m unittest discover -s tests -v
 ```
 
-测试覆盖三个适配器的已安装命令、原文保留、并发及重放、会话恢复、敏感工具字段过滤、配置保留、权限和失败重试。
+测试覆盖原生适配器的安装和事件处理、原文保留、并发及重放、会话恢复、敏感工具字段过滤、配置保留、权限和失败重试。
 
 本机装有相应的 CLI 后，可运行其原生集成测试。
 
 ```sh
 python3 tests/smoke_cli.py codex claude
 python3 tests/smoke_cli.py gemini
+python3 tests/smoke_cli.py agy
 ```
 
 集成测试通过临时用户配置启动真实 CLI，使用仅监听回环地址的模拟模型服务。每个 CLI 并发启动两个会话，再恢复其中一个会话并验证日志。Codex 的测试进程仅在临时配置中为已知测试 Hook 跳过信任提示。

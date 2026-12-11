@@ -12,11 +12,13 @@ from session_logger import NATIVE_EVENTS, atomic_write, file_lock, safe_dir, tim
 
 
 CONFIG = {
+    "agy": (None, ".gemini/config", "hooks.json"),
     "codex": ("CODEX_HOME", ".codex", "hooks.json"),
     "claude": ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
     "gemini": ("GEMINI_CLI_HOME", ".gemini", "settings.json"),
 }
 OWNED_SCRIPT = "agent-session-logger.py"
+AGY_GROUP = "agent-session-logger"
 SCRIPT_HEADER = "# Managed runtime for agent-session-logger."
 MODERN_CLAUDE_EVENTS = {"PostToolUseFailure", "StopFailure", "Interrupt"}
 
@@ -30,7 +32,7 @@ def configured_events(harness, modern_claude):
 
 def harness_home(harness):
     variable, default, _ = CONFIG[harness]
-    value = os.environ.get(variable)
+    value = os.environ.get(variable) if variable else None
     if harness == "gemini" and value:
         # Gemini's custom home is the parent of the .gemini folder.
         return Path(value).expanduser() / default
@@ -89,6 +91,35 @@ def merge_hooks(config, harness, script, events, install):
         config.pop("hooks", None)
 
 
+def agy_handlers(event, group):
+    entries = group.get(event)
+    if not isinstance(entries, list):
+        return []
+    if event != "PostToolUse":
+        return entries
+    return [handler for entry in entries if isinstance(entry, dict) and isinstance(entry.get("hooks"), list)
+            for handler in entry["hooks"]]
+
+
+def merge_agy_hooks(config, script, events, install):
+    group = config.get(AGY_GROUP)
+    if AGY_GROUP in config:
+        if not isinstance(group, dict) or not any(agy_handlers(event, group) for event in events):
+            raise ValueError(f"Existing {AGY_GROUP} group belongs to another hook")
+        handlers = [handler for event in events for handler in agy_handlers(event, group)]
+        if set(group) - set(events) - {"enabled"} or not all(ours(handler, "agy", script) for handler in handlers):
+            raise ValueError(f"Existing {AGY_GROUP} group contains custom hooks")
+    if install:
+        handler = {"type": "command", "command": shlex.join([sys.executable, str(script), "hook", "agy"]),
+                   "timeout": 10}
+        config[AGY_GROUP] = {
+            event: [{"matcher": "", "hooks": [handler]}] if event == "PostToolUse" else [handler]
+            for event in events
+        }
+    else:
+        config.pop(AGY_GROUP, None)
+
+
 def manage(action, harness, home=None, modern_claude=False):
     home = Path(os.path.abspath(Path(home or harness_home(harness)).expanduser()))
     config_path = home / CONFIG[harness][2]
@@ -106,17 +137,24 @@ def manage(action, harness, home=None, modern_claude=False):
         if not isinstance(config, dict):
             raise ValueError("Expected an object in the configuration file")
         if action == "status":
-            hooks = config.get("hooks", {})
-            if not isinstance(hooks, dict):
-                raise ValueError("The existing hooks value must be an object")
-            events = [
-                event for event in required
-                if any(
-                    ours(handler, harness, script)
-                    for group in (hooks.get(event) or []) if isinstance(group, dict)
-                    for handler in (group.get("hooks") or [])
-                )
-            ]
+            if harness == "agy":
+                group = config.get(AGY_GROUP, {})
+                events = []
+                if isinstance(group, dict) and group.get("enabled") is not False:
+                    events = [event for event in required
+                              if any(ours(handler, harness, script) for handler in agy_handlers(event, group))]
+            else:
+                hooks = config.get("hooks", {})
+                if not isinstance(hooks, dict):
+                    raise ValueError("The existing hooks value must be an object")
+                events = [
+                    event for event in required
+                    if any(
+                        ours(handler, harness, script)
+                        for group in (hooks.get(event) or []) if isinstance(group, dict)
+                        for handler in (group.get("hooks") or [])
+                    )
+                ]
             if not events:
                 return f"{harness}: disabled"
             if not script.is_file():
@@ -127,7 +165,10 @@ def manage(action, harness, home=None, modern_claude=False):
         if script.exists() and SCRIPT_HEADER not in script.read_text(encoding="utf-8").splitlines()[:2]:
             raise ValueError("Runtime path contains a file not owned by this installer")
         before = json.dumps(config, ensure_ascii=False, sort_keys=True)
-        merge_hooks(config, harness, script, required, action == "install")
+        if harness == "agy":
+            merge_agy_hooks(config, script, required, action == "install")
+        else:
+            merge_hooks(config, harness, script, required, action == "install")
         if action == "install":
             runtime = Path(__file__).with_name("session_logger.py").read_text(encoding="utf-8")
             if not script.exists() or script.read_text(encoding="utf-8") != runtime:

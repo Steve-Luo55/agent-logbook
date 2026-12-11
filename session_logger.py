@@ -21,6 +21,7 @@ from uuid import uuid4
 
 
 NATIVE_EVENTS = {
+    "agy": ("SessionStart", "PreInvocation", "PostToolUse", "Stop"),
     "codex": ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "Interrupt", "SessionEnd"),
     "claude": ("SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure",
                "Stop", "StopFailure", "Interrupt", "SessionEnd"),
@@ -53,8 +54,8 @@ TEST_ACTION = re.compile(
 BUILD_ACTION = re.compile(r"^\s*(npm (?:run )?build|pnpm (?:run )?build|cargo build|go build|make)(?=\s|$)")
 READ_ACTION = re.compile(r"^\s*(rg|grep|git (?:status|diff|log|show)|ls|pwd|sed|cat)(?=\s|$)")
 PATCH_PATH = re.compile(r"(?m)^\*\*\* (?:Add|Update|Delete) File: (.+)$")
-FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "read_file", "write_file", "replace"}
-SHELL_TOOLS = {"Bash", "exec_command", "run_shell_command", "shell"}
+FILE_TOOLS = {"Read", "Edit", "Write", "MultiEdit", "NotebookEdit", "read_file", "write_file", "edit_file", "replace"}
+SHELL_TOOLS = {"Bash", "exec_command", "run_shell_command", "run_command", "shell"}
 STATUSES = {"unknown", "returned", "failed"}
 EXIT_LINE = re.compile(r"(?im)^(?:Process exited with code|Exit code)\s*[:=]?\s*(-?\d{1,5})\s*$")
 TEST_COUNT = re.compile(r"\b(\d{1,9})\s+(passed|failed|skipped|error(?:s)?)\b", re.I)
@@ -375,6 +376,112 @@ def native_event(db, harness, payload):
     return result
 
 
+def reverse_jsonl(handle):
+    """Read a finalized JSONL snapshot from the tail, without loading its history."""
+    position = handle.seek(0, os.SEEK_END)
+    if not position:
+        return
+    handle.seek(position - 1)
+    if handle.read(1) != b"\n":
+        return
+    trailing = b""
+    while position:
+        start = max(0, position - 65536)
+        handle.seek(start)
+        lines = (handle.read(position - start) + trailing).split(b"\n")
+        trailing = lines[0]
+        yield from reversed(lines[1:])
+        position = start
+    yield trailing
+
+
+def agy_transcript(payload, session):
+    value = payload.get("transcriptPath")
+    if not isinstance(value, str):
+        return None
+    path = Path(value).expanduser()
+    expected = Path.home() / ".gemini/antigravity-cli/brain" / session / ".system_generated/logs"
+    if (path.is_absolute() and path.parent.resolve() == expected.resolve()
+            and path.name in {"transcript_full.jsonl", "transcript.jsonl"}):
+        return path
+    return None
+
+
+def agy_latest_turn(path, step_limit=None):
+    if not path or path.is_symlink() or not path.is_file():
+        return None, None
+    response = None
+    with path.open("rb") as handle:
+        for line in reverse_jsonl(handle):
+            if not line:
+                continue
+            try:
+                row = mapping(json.loads(line))
+            except (ValueError, UnicodeDecodeError):
+                break
+            index = row.get("step_index")
+            if type(index) is not int or (step_limit is not None and index >= step_limit):
+                continue
+            if row.get("source") == "USER_EXPLICIT" and row.get("type") == "USER_INPUT":
+                return row, response
+            if response is None and row.get("source") == "MODEL" and row.get("type") == "PLANNER_RESPONSE":
+                response = row
+    return None, None
+
+
+def agy_event(db, payload, path):
+    event = payload["hookEventName"]
+    if event == "SessionStart":
+        return {"event": "session_start"}
+    if event == "PreInvocation" and payload.get("invocationNum") != 0:
+        return None
+    if event == "PostToolUse":
+        active = meta(db, "agy_active")
+        tool = mapping(payload.get("toolCall"))
+        index = payload.get("stepIdx")
+        if not active or not tool.get("id") or type(index) is not int or index <= active["index"]:
+            return None
+        entry = db.execute("SELECT prompt FROM turns WHERE id = ?", (active["id"],)).fetchone()
+        if not entry or payload.get("lastUserInput") != entry[0]:
+            return None
+        args = mapping(tool.get("args"))
+        error = payload.get("error")
+        exit_code = re.fullmatch(r"exit status (-?\d{1,5})", error) if isinstance(error, str) else None
+        return {
+            "event": "tool", "turn_id": active["id"], "tool_id": tool["id"], "tool_name": tool.get("name"),
+            "tool_input": {"command": args.get("CommandLine"), "path": args.get("Path")},
+            "status": "failed" if error else "returned", "exit_code": int(exit_code[1]) if exit_code else None,
+        }
+    prompt = payload.get("lastUserInput")
+    if not isinstance(prompt, str):
+        return None
+    limit = payload.get("initialNumSteps")
+    user, response = agy_latest_turn(path, limit if event == "PreInvocation" and type(limit) is int else None)
+    if not user or user.get("status") != "DONE" or not isinstance(user.get("created_at"), str):
+        return None
+    index, stamp = user["step_index"], user.get("created_at")
+    turn_id = hashlib.sha256(json.dumps([index, stamp, prompt], ensure_ascii=False).encode()).hexdigest()
+    result = {"turn_id": turn_id}
+    if event == "PreInvocation":
+        set_meta(db, "agy_active", {"id": turn_id, "index": index})
+        return dict(result, event="prompt", text=prompt, timestamp=stamp)
+    existing = db.execute("SELECT 1 FROM turns WHERE id = ? AND prompt IS NOT NULL", (turn_id,)).fetchone()
+    if not existing:
+        return None
+    reason = payload.get("terminationReason")
+    if reason == "USER_CANCELED":
+        return dict(result, event="interrupted")
+    if payload.get("error") or reason in {"ERROR", "MAX_INVOCATIONS", "MAX_FORCED_INVOCATIONS",
+                                          "MAX_TOKEN_BUDGET_EXCEEDED"}:
+        return dict(result, event="failed")
+    if (reason == "NO_TOOL_CALL" and payload.get("fullyIdle") is True and response
+            and response.get("status") == "DONE" and not response.get("tool_calls")
+            and "content" not in (response.get("truncated_fields") or [])
+            and isinstance(response.get("content"), str) and response["content"]):
+        return dict(result, event="complete", text=response["content"], timestamp=response.get("created_at"))
+    return {"event": "checkpoint"}
+
+
 def recover_turn(db, turn, final, stamp):
     if not isinstance(turn, str) or not isinstance(final, str) or not final:
         return
@@ -493,12 +600,22 @@ def record(event, state=None, native=None):
     """Apply an adapter event or a native payload under a session lock."""
     if not isinstance(event, dict):
         raise ValueError("Expected a JSON object")
-    if native and (event.get("agent_id") or event.get("hook_event_name") not in NATIVE_EVENTS[native]):
+    if native == "agy":
+        session = event.get("conversationId")
+        if (event.get("hookEventName") not in NATIVE_EVENTS["agy"]
+                or event.get("rootConversationId", session) != session):
+            return None
+    else:
+        session = event.get("session_id")
+    if native and native != "agy" and (event.get("agent_id") or event.get("hook_event_name") not in NATIVE_EVENTS[native]):
         return None
     if not native and (type(event.get("version")) is not int or event["version"] != 1):
         raise ValueError("Unsupported event version")
-    harness, session = native or event.get("harness"), event.get("session_id")
+    harness = native or event.get("harness")
     key = identity(harness, session)
+    transcript = agy_transcript(event, session) if native == "agy" else None
+    if native == "agy" and transcript is None:
+        return None
     base = safe_dir(Path(state) if state is not None else data_home())
     with file_lock(base / (key + ".lock")):
         dbpath = base / (key + ".sqlite3")
@@ -518,8 +635,13 @@ def record(event, state=None, native=None):
                 if native == "claude" and event["hook_event_name"] in {"SessionStart", "UserPromptSubmit"}:
                     recover_finals(db, harness, session, event.get("transcript_path"),
                                    startup=event["hook_event_name"] == "SessionStart")
-                normalized = native_event(db, harness, event) if native else event
+                if native == "agy":
+                    normalized = agy_event(db, event, transcript)
+                else:
+                    normalized = native_event(db, harness, event) if native else event
                 if normalized:
+                    if native == "agy" and normalized["event"] == "complete":
+                        source = "transcript"
                     apply_event(db, normalized, source)
                     if native and normalized["event"] == "checkpoint":
                         recover_finals(db, harness, session, event.get("transcript_path"))
@@ -529,16 +651,19 @@ def record(event, state=None, native=None):
 
 
 def hook(harness, stream):
+    payload = {}
     try:
-        record(json.load(stream), native=harness)
+        payload = json.load(stream)
+        record(payload, native=harness)
     except Exception as exc:
         try:
             base = safe_dir(data_home())
             atomic_write(base / f"last-error-{harness}.txt", f"{timestamp()} {type(exc).__name__}\n")
         except Exception:
             pass
-    # The protocol expects a neutral JSON response on Codex Stop and Gemini hooks.
-    if harness in {"codex", "gemini"}:
+    if harness == "agy" and mapping(payload).get("hookEventName") == "Stop":
+        print('{"decision":"allow"}')
+    elif harness in {"agy", "codex", "gemini"}:
         print("{}")
     return 0
 

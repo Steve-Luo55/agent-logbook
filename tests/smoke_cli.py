@@ -12,6 +12,7 @@ import threading
 from uuid import uuid4
 
 REPLY = "# Local fixture\n\n```python\n  x = 1\n```\n---"
+AGY_REPLY = REPLY + "\n" + "完整文字 " * 1600
 FIRST = "# Prompt one\n\nTesting 中文 and four backticks: ````"
 SECOND = "Second turn with a different prompt."
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,8 +51,10 @@ class Mock(BaseHTTPRequestHandler):
             events += [{"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                         "usage": {"output_tokens": 0}}, {"type": "message_stop"}]
         elif ":streamGenerateContent" in self.path:
-            REQUESTS.append("gemini")
-            events = [{"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": REPLY}]},
+            agy = "/models/gemini-4-argon:" in self.path
+            REQUESTS.append("agy" if agy else "gemini")
+            reply = AGY_REPLY if agy else REPLY
+            events = [{"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": reply}]},
                         "finishReason": "STOP"}], "usageMetadata": {"promptTokenCount": 0,
                         "candidatesTokenCount": 0, "totalTokenCount": 0}}]
         else:
@@ -75,8 +78,8 @@ def run(argv, project, environment):
 def verify(harness, base, url):
     project = base / "project with spaces"
     project.mkdir()
-    home = base / harness if harness != "gemini" else base / ".gemini"
-    home.mkdir()
+    home = {"gemini": base / ".gemini", "agy": base / ".gemini/config"}.get(harness, base / harness)
+    home.mkdir(parents=True)
     db = base / "state"
     env = {key: os.environ[key] for key in ("PATH", "TMPDIR", "USER", "LANG") if key in os.environ}
     env.update(AGENT_SESSION_LOGGER_STATE_DIR=str(db))
@@ -97,7 +100,7 @@ def verify(harness, base, url):
         first_id, second_id = (str(uuid4()) for _ in range(2))
         args = ([*command, "--session-id", first_id, FIRST],
                 [*command, "--session-id", second_id, "Third prompt from another session."])
-    else:
+    elif harness == "gemini":
         env.update(GEMINI_CLI_HOME=str(base), GOOGLE_GEMINI_BASE_URL=url, GEMINI_API_KEY="fixture-only",
                    GEMINI_CLI_TRUST_WORKSPACE="true", GEMINI_TELEMETRY_ENABLED="false")
         settings = home / "settings.json"
@@ -105,6 +108,13 @@ def verify(harness, base, url):
         config["security"] = {"auth": {"selectedType": "gemini-api-key"}}
         settings.write_text(json.dumps(config))
         command = ["gemini", "--output-format", "json", "--model", "gemini-2.5-flash"]
+        args = ([*command, "-p", FIRST], [*command, "-p", "Third prompt from another session."])
+    else:
+        env.update(HOME=str(base), GOOGLE_GEMINI_BASE_URL=url, GEMINI_API_KEY="fixture-only")
+        agy_config = base / ".gemini/antigravity-cli"
+        agy_config.mkdir()
+        (agy_config / "settings.json").write_text(json.dumps({"modelProvider": "gemini"}))
+        command = ["agy", "--output-format", "json", "--disable-slash-commands", "--model", "Gemini 4 Argon (Low)"]
         args = ([*command, "-p", FIRST], [*command, "-p", "Third prompt from another session."])
     with concurrent.futures.ThreadPoolExecutor() as pool:
         runs = list(pool.map(lambda arg: run(arg, project, env), args))
@@ -114,25 +124,29 @@ def verify(harness, base, url):
         resume = [*command, "resume", session, SECOND]
     elif harness == "claude":
         resume = [*command, "--resume", first_id, SECOND]
-    else:
+    elif harness == "gemini":
         session = json.loads(runs[0])["session_id"]
         resume = [*command, "--resume", session, "-p", SECOND]
+    else:
+        session = json.loads(runs[0])["conversation_id"]
+        resume = [*command, "--conversation", session, "-p", SECOND]
     run(resume, project, env)
     logs = list((project / f"docs/agent-logs/{harness}").glob("*.md"))
     assert len(logs) == 2, (harness, logs, [p.name for p in db.glob("*")])
     texts = [p.read_text() for p in logs]
     principal = next((text for text in texts if FIRST in text), "")
-    assert SECOND in principal and principal.count(REPLY) == 2, (harness, texts)
-    assert any("Third prompt from another session." in text and text.count(REPLY) == 1 for text in texts)
+    reply = AGY_REPLY.strip() if harness == "agy" else REPLY
+    assert SECOND in principal and principal.count(reply) == 2, (harness, [len(text) for text in texts])
+    assert any("Third prompt from another session." in text and text.count(reply) == 1 for text in texts)
     assert not list(db.glob("last-error-*")), (harness, [p.read_text() for p in db.glob("last-error-*")])
     print(f"{harness}: 2 concurrent sessions + 1 resumed turn verified", flush=True)
 
 
 def main():
-    available = {"codex", "claude", "gemini"}
+    available = {"agy", "codex", "claude", "gemini"}
     harnesses = sys.argv[1:] or sorted(available)
     if any(harness not in available for harness in harnesses):
-        raise SystemExit("Usage: python3 tests/smoke_cli.py [codex] [claude] [gemini]")
+        raise SystemExit("Usage: python3 tests/smoke_cli.py [agy] [codex] [claude] [gemini]")
     with ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server, tempfile.TemporaryDirectory(
         prefix="agent-logger-smoke-"
     ) as directory:

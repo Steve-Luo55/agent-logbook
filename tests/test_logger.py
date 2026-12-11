@@ -251,6 +251,55 @@ class RecordTest(unittest.TestCase):
             self.assertIn("JSONDecodeError", diagnostic.read_text())
             self.assertNotIn("{invalid", diagnostic.read_text())
 
+    def test_agy_stop_verifies_terminal_snapshot_and_keeps_full_text(self):
+        profile = self.base / "profile"
+        directory = profile / ".gemini/antigravity-cli/brain/agy-session/.system_generated/logs"
+        directory.mkdir(parents=True)
+        transcript = directory / "transcript_full.jsonl"
+        context = {
+            "conversationId": "agy-session", "rootConversationId": "agy-session",
+            "cwd": str(self.project), "transcriptPath": str(transcript),
+            "lastUserInput": "  long prompt 中文  \n",
+        }
+        user = {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE",
+                "created_at": "2026-12-11T03:00:00Z", "content": "enriched prompt with runtime metadata"}
+        assistant = {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                     "content": "完整回复" * 10000, "thinking": "hidden reasoning"}
+        stop = {"fullyIdle": True, "terminationReason": "NO_TOOL_CALL"}
+
+        def write(*rows):
+            transcript.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+                                  encoding="utf-8")
+
+        def send(event, **fields):
+            return logger.record(dict(context, hookEventName=event, **fields), self.state, native="agy")
+
+        with patch.object(Path, "home", return_value=profile):
+            write(user)
+            send("SessionStart")
+            output = send("PreInvocation", invocationNum=0, initialNumSteps=1)
+            self.assertIsNotNone(output)
+            self.assertIsNone(send("PreInvocation", invocationNum=1, initialNumSteps=1))
+            self.assertIsNone(send("PreInvocation", invocationNum=0, initialNumSteps=1, rootConversationId="root"))
+            tool = {"id": "call-1", "name": "run_command", "args": {"CommandLine": "pytest --password=example"}}
+            send("PostToolUse", toolCall=tool, stepIdx=1, error="exit status 1")
+            send("PostToolUse", toolCall=tool, stepIdx=1, error="exit status 1")
+            write(user, dict(assistant, truncated_fields=["content"]))
+            send("Stop", **stop)
+            self.assertIn("unavailable (pending)", output.read_text())
+            write(user, assistant)
+            send("Stop", **dict(stop, fullyIdle=False))
+            self.assertIn("unavailable (pending)", output.read_text())
+            send("Stop", **stop)
+            send("Stop", **stop)
+            content = output.read_text()
+            self.assertIn(context["lastUserInput"], content)
+            self.assertIn(assistant["content"], content)
+            self.assertEqual(content.count("run_command · pytest → exit 1"), 1)
+            self.assertEqual(content.count("### User Prompt"), 1)
+            for excluded in ("runtime metadata", "hidden reasoning", "--password=example", "exit 1 × 2"):
+                self.assertNotIn(excluded, content)
+
     def test_default_git_ignore_is_effective(self):
         (self.project / ".git").unlink()
         subprocess.run(["git", "init", "-q", self.project], check=True)
@@ -261,6 +310,25 @@ class RecordTest(unittest.TestCase):
 
 
 class InstallTests(unittest.TestCase):
+    def test_agy_installer_preserves_other_named_groups(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            config = home / "hooks.json"
+            original = {"other-hook": {"Stop": [{"type": "command", "command": "echo keep"}]}}
+            config.write_text(json.dumps(original))
+            manage.manage("install", "agy", home)
+            first = config.read_bytes()
+            manage.manage("install", "agy", home)
+            self.assertEqual(config.read_bytes(), first)
+            settings = json.loads(first)
+            self.assertEqual(settings["other-hook"], original["other-hook"])
+            self.assertIn("configured", manage.manage("status", "agy", home))
+            own = settings["agent-session-logger"]
+            self.assertEqual(own["Stop"][0]["type"], "command")
+            self.assertEqual(own["PostToolUse"][0]["hooks"][0]["type"], "command")
+            manage.manage("uninstall", "agy", home)
+            self.assertEqual(json.loads(config.read_text()), original)
+
     def test_installed_command_replay_preserves_configuration(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp)
