@@ -6,3 +6,9 @@ docs/claude-logs/
 *.sqlite3
 *.sqlite3-*
 *.jsonl
+.agent-logbook-off
+*.egg-info/
+build/
+dist/
+.venv/
+*.pyz

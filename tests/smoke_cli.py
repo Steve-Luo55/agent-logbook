@@ -17,6 +17,8 @@ FIRST = "# Prompt one\n\nTesting 中文 and four backticks: ````"
 SECOND = "Second turn with a different prompt."
 ROOT = Path(__file__).resolve().parents[1]
 REQUESTS = []
+CATALOG = set()
+PROBES = []
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -25,6 +27,12 @@ class Mock(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body = json.dumps(request)
+        for name in ("list_sessions", "read_turn", "search_turns"):
+            if name in body:
+                CATALOG.add(name)
+        if "agent-logbook" in body:
+            CATALOG.add("agent-logbook")
         ident = uuid4().hex
         if self.path.endswith("/responses"):
             REQUESTS.append("codex")
@@ -36,6 +44,13 @@ class Mock(BaseHTTPRequestHandler):
                     "input_tokens": 0, "input_tokens_details": None, "output_tokens": 0,
                     "output_tokens_details": None, "total_tokens": 0}}},
             ]
+            if "Third prompt from another session." in body and "logbook-probe" not in body:
+                events[1]["item"] = {"type": "function_call", "namespace": "mcp__agent_logbook",
+                                     "name": "list_sessions", "call_id": "logbook-probe",
+                                     "arguments": "{}", "id": "fc_" + ident}
+            elif "logbook-probe" in body:
+                PROBES.extend(e["output"] for e in request["input"] if e.get("type") == "function_call_output"
+                              and e.get("call_id") == "logbook-probe")
         elif self.path.split("?")[0] == "/v1/messages":
             REQUESTS.append("claude")
             message = {"type": "message", "id": "msg-" + ident, "role": "assistant", "content": [],
@@ -69,9 +84,15 @@ class Mock(BaseHTTPRequestHandler):
 
 
 def run(argv, project, environment):
-    result = subprocess.run(argv, cwd=project, env=environment, capture_output=True, text=True, timeout=35)
+    try:
+        result = subprocess.run(argv, cwd=project, env=environment, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=50)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{argv[0]} timed out: {str(exc.stderr)[-1500:]} {str(exc.stdout)[-800:]}") from None
     if result.returncode:
         raise RuntimeError(f"{argv[0]} exited {result.returncode}: {result.stderr[-2400:]} {result.stdout[-600:]}")
+    if "list" in argv and "mcp" in argv:
+        return result.stdout + result.stderr
     return result.stdout
 
 
@@ -80,23 +101,32 @@ def verify(harness, base, url):
     project.mkdir()
     home = {"gemini": base / ".gemini", "agy": base / ".gemini/config"}.get(harness, base / harness)
     home.mkdir(parents=True)
-    db = base / "state"
+    db = base / ".local/state/agent-session-logger"
     env = {key: os.environ[key] for key in ("PATH", "TMPDIR", "USER", "LANG") if key in os.environ}
-    env.update(AGENT_SESSION_LOGGER_STATE_DIR=str(db))
-    run([sys.executable, str(ROOT / "manage.py"), "install", harness, "--home", str(home)], project, env)
+    env.update(HOME=str(base), NO_PROXY="127.0.0.1,localhost",
+               no_proxy="127.0.0.1,localhost")
+    CATALOG.clear()
+    PROBES.clear()
+    manager = [sys.executable, str(ROOT / "manage.py")]
+    def manage(action, *flags):
+        return run([*manager, action, harness, "--home", str(home), *flags], project, env)
     if harness == "codex":
-        env.update(CODEX_HOME=str(home))
         (home / "config.toml").write_text(
             f'model_provider = "fixture"\nmodel = "gpt-5"\n'
-            f'[model_providers.fixture]\nname = "fixture"\nbase_url = "{url}/v1"\nwire_api = "responses"\n'
+            f'[model_providers.fixture]\nname = "fixture"\nbase_url = "{url}/v1"\nwire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 0\n'
         )
+    manage("install", "--mcp")
+    manage("install", "--mcp")
+    assert "MCP registered" in manage("status")
+    if harness == "codex":
+        env.update(CODEX_HOME=str(home))
         command = ["codex", "exec", "--skip-git-repo-check", "--dangerously-bypass-hook-trust", "--json"]
         args = ([*command, FIRST], [*command, "Third prompt from another session."])
     elif harness == "claude":
         env.update(CLAUDE_CONFIG_DIR=str(home), ANTHROPIC_BASE_URL=url, ANTHROPIC_API_KEY="fixture-only",
                    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", DISABLE_TELEMETRY="1",
                    DISABLE_ERROR_REPORTING="1", DISABLE_AUTOUPDATER="1")
-        command = ["claude", "-p", "--strict-mcp-config", "--tools", "", "--model", "claude-haiku-4-5-20251001"]
+        command = ["claude", "-p", "--tools", "", "--model", "claude-haiku-4-5-20251001"]
         first_id, second_id = (str(uuid4()) for _ in range(2))
         args = ([*command, "--session-id", first_id, FIRST],
                 [*command, "--session-id", second_id, "Third prompt from another session."])
@@ -116,6 +146,9 @@ def verify(harness, base, url):
         (agy_config / "settings.json").write_text(json.dumps({"modelProvider": "gemini"}))
         command = ["agy", "--output-format", "json", "--disable-slash-commands", "--model", "Gemini 4 Argon (Low)"]
         args = ([*command, "-p", FIRST], [*command, "-p", "Third prompt from another session."])
+    if harness in {"agy", "gemini"}:
+        listing = run([harness, "mcp", "list"], project, env)
+        assert "agent-logbook" in listing and ("enabled" if harness == "agy" else "Connected") in listing, listing
     with concurrent.futures.ThreadPoolExecutor() as pool:
         runs = list(pool.map(lambda arg: run(arg, project, env), args))
     if harness == "codex":
@@ -139,7 +172,15 @@ def verify(harness, base, url):
     assert SECOND in principal and principal.count(reply) == 2, (harness, [len(text) for text in texts])
     assert any("Third prompt from another session." in text and text.count(reply) == 1 for text in texts)
     assert not list(db.glob("last-error-*")), (harness, [p.read_text() for p in db.glob("last-error-*")])
-    print(f"{harness}: 2 concurrent sessions + 1 resumed turn verified", flush=True)
+    if harness == "gemini":
+        assert "agent-logbook" in CATALOG, CATALOG
+    else:
+        assert {"read_turn", "search_turns", "list_sessions"} <= CATALOG, CATALOG
+    if harness == "codex":
+        assert "codex/" in str(PROBES), PROBES
+    print(f"{harness}: 2 concurrent sessions + 1 resumed turn and MCP discovery verified", flush=True)
+    manage("uninstall")
+    assert "MCP absent" in manage("status")
 
 
 def main():

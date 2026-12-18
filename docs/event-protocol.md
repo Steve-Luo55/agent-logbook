@@ -1,4 +1,6 @@
-# 自定义 Harness 接入
+# JSONL adapter · 自定义 Harness 接入
+
+For automatic logging, forward one UTF-8 JSON event per line to `python3 agent-logbook.pyz ingest --jsonl`. Use stable session and turn IDs, pass the absolute project directory on the first event, and send the final visible reply after streaming finishes. Retry with the same IDs to avoid duplicates. The example below creates one complete turn. Only pass content the user has authorized you to save.
 
 Harness 需要有会话和轮次的稳定 ID，并且能从本地回调提供用户原文及最终回复。接入时从生命周期回调转发事件。每条 JSON 使用 UTF-8，可逐条调用，也可按顺序通过 JSONL 批量导入。
 

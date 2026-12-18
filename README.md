@@ -1,87 +1,88 @@
-# Agent Session Logger
+# Agent Logbook
 
-自动把 Agent 会话保存为项目里的 Markdown。每轮依次保留完整的用户输入、最终回复和简短的工具摘要。记录器在本地运行，只用 Python 标准库，额外模型调用和 Token 消耗均为零。
+[简体中文](README.zh-CN.md) · [Download](https://github.com/Steve-Luo55/agent-logbook/releases/latest) · [MCP setup](docs/mcp.md) · [Custom harnesses](docs/event-protocol.md)
 
-## 安装
+Keep a Markdown record of coding sessions in each project. Pick up work in another agent by asking it to search the same project's history.
 
-需要 macOS 或 Linux，以及 Python 3.9+。在 GitHub 上具有私有仓库的读取权限后，执行以下命令。
+> In Claude Code, ask “Which migration did we decide on in Codex last week? Find the original answer in Agent Logbook.”
+
+- **Automatic recording** uses native hooks. It saves the user prompt, final response and a short tool summary without extra model calls.
+- **Optional MCP** gives agents three read-only tools for recent sessions, keyword search and paged retrieval. Results can enter the model's context.
+- **Local storage** uses plain Markdown and SQLite. No account, API key, background service or runtime dependency beyond Python is required by the logger.
+
+## Install
+
+macOS or Linux · Python 3.9+ · a CLI with the corresponding hook events
+
+With [uv](https://docs.astral.sh/uv/) and Git, run this once for Codex.
 
 ```sh
-git clone https://github.com/Steve-Luo55/agent-session-logger.git
-cd agent-session-logger
-python3 manage.py install codex claude
+uvx --from git+https://github.com/Steve-Luo55/agent-logbook@v0.1.0 agent-logbook install codex --mcp
 ```
 
-重新启动对应客户端。Codex 首次安装后在 CLI 中输入 `/hooks`，审阅并信任本记录器的 Hook。Codex 和 Claude 用户级 Hook 在加载对应本机用户配置的项目中生效，包括在 VS Code 集成终端里启动的 CLI。IDE 扩展内的聊天由扩展是否加载这些 Hook 决定。[Codex Hook 文档](https://learn.chatgpt.com/docs/hooks) · [Claude Code Hook 文档](https://code.claude.com/docs/en/hooks)
+**Restart Codex**, open `/hooks` to review and trust the new hooks, then check `/mcp` for `agent-logbook`. Start a new turn in a project. Open `docs/agent-logs/codex/` to see the result. [Codex hooks](https://developers.openai.com/codex/hooks/) · [Codex MCP](https://developers.openai.com/codex/mcp/)
 
-| Harness | 入口 | 配置目录 |
+Replace `codex` with `claude`, `agy`, `gemini` or a space-separated list. Omit `--mcp` for recording alone. The installer targets the selected user profiles across projects. **Prompts and replies are stored verbatim.** To exclude a project, create `.agent-logbook-off` in its root before starting the agent.
+
+### Just Python
+
+Download [agent-logbook.pyz](https://github.com/Steve-Luo55/agent-logbook/releases/download/v0.1.0/agent-logbook.pyz) and its [SHA-256 checksum](https://github.com/Steve-Luo55/agent-logbook/releases/download/v0.1.0/agent-logbook.pyz.sha256) to the same directory. The archive is a self-contained Python zipapp. Choose the clients you use.
+
+```sh
+shasum -a 256 -c agent-logbook.pyz.sha256
+python3 agent-logbook.pyz install codex claude agy gemini --mcp
+```
+
+From source, use `python3 manage.py` in place of `python3 agent-logbook.pyz`. The installed runtime lives in each client's config directory. You can remove the download or checkout after setup. Keep the underlying Python interpreter installed.
+
+| Client | Hook configuration | After installation |
 | --- | --- | --- |
-| Google Antigravity CLI | `python3 manage.py install agy` | `~/.gemini/config/hooks.json` |
-| Codex CLI | `python3 manage.py install codex` | `$CODEX_HOME/hooks.json` 或 `~/.codex/hooks.json` |
-| Claude Code | `python3 manage.py install claude` | `$CLAUDE_CONFIG_DIR/settings.json` 或 `~/.claude/settings.json` |
-| Gemini CLI | `python3 manage.py install gemini` | `$GEMINI_CLI_HOME/.gemini/settings.json` 或 `~/.gemini/settings.json` |
-| 其他 Harness | [JSONL 接入指南](docs/event-protocol.md) | 由 Harness 的生命周期回调调用 |
+| [Codex CLI](https://developers.openai.com/codex/hooks/) | `~/.codex/hooks.json` | Review `/hooks` on first use and after changes |
+| [Claude Code](https://code.claude.com/docs/en/hooks) | `~/.claude/settings.json` | Restart Claude Code |
+| [Antigravity CLI](https://antigravity.google/docs/hooks/) | `~/.gemini/config/hooks.json` | Restart `agy`, check `/hooks` for `agent-session-logger` |
+| [Gemini CLI](https://geminicli.com/docs/hooks/reference/) | `~/.gemini/settings.json` | Use a version supporting BeforeAgent and AfterAgent |
+| Other clients | [stdio MCP](docs/mcp.md) or [JSONL callbacks](docs/event-protocol.md) | Use callbacks for automatic capture |
 
-Claude Code 2.1.335+ 可用 `python3 manage.py install claude --claude-modern` 额外监听工具失败、轮次失败和中断事件。CLI 与 IDE 扩展共用配置且版本较旧时，使用默认安装命令。Gemini CLI 需要支持 `BeforeAgent` 和 `AfterAgent` 的版本。[Claude Code Hook 事件](https://code.claude.com/docs/en/hooks#hook-events) · [Gemini CLI Hook 文档](https://geminicli.com/docs/hooks/reference/)
+A terminal inside an editor works like any other terminal. An IDE's own chat must load the same hooks or MCP configuration. A standalone MCP connection only sees the tool arguments supplied by its host. It cannot passively capture every turn.
 
-Antigravity CLI 安装后重新启动 `agy`，在会话里输入 `/hooks` 查看 `agent-session-logger`。新会话的日志存放在项目的 `docs/agent-logs/agy/`。本地适配器从 Hook 接收 `lastUserInput`，从 CLI 提供的 transcript 读取已确认的最终回复。若 transcript 缺少完整文本，该轮保留待确认状态。[Antigravity CLI Hook 文档](https://antigravity.google/docs/hooks/)
+## Find a past decision
 
-可用 `--home` 指定独立账号的配置目录。
-
-```sh
-python3 manage.py install claude --home "$HOME/.claude-personal-pro"
-```
-
-安装器合并现有 Hook 配置，并在修改前保存备份。重复安装会更新本记录器的命令。安装完成后可移动或移除 Git checkout，Hook 会从客户端配置目录中的脚本运行。升级后重新执行安装命令即可更新脚本。
-
-## 看日志
+Start the client in the same project. Try asking it to “Search Agent Logbook for ‘migration’ and read the matching final answer.” The server only reads sessions with a local export and a matching local database for that project. It returns excerpts and numbered turns. You can always open the Markdown directly.
 
 ```text
-你的项目/
-└── docs/agent-logs/
-    ├── codex/2026-12-11-<session-id>.md
-    ├── claude/2026-12-11-<session-id>.md
-    ├── agy/2026-12-11-<session-id>.md
-    └── gemini/2026-12-11-<session-id>.md
+docs/agent-logs/
+  codex/2026-12-11-<session-id>.md
+  claude/2026-12-11-<session-id>.md
+  agy/2026-12-11-<session-id>.md
+  gemini/2026-12-11-<session-id>.md
 ```
 
-- 首次识别的工作目录用于确定项目。优先选择最近的 Git 根目录，其次选择带项目标记的祖先目录。会话恢复、跨日或切换工作目录后，沿用首次记录的位置和文件名。没有项目标记时使用启动目录。
-- 标题按轮次编号，从输入提取开头。在支持相应 HTML/CSS 的阅读器中最多显示两行。正文用动态围栏保护换行、缩进、代码块等原文，可以从日志源码提取。
-- 工具摘要记录可取得的操作类别、部分文件路径及明确报告的退出状态或测试计数。输入和最终回复保持原样。日志正文可能含有敏感内容，请按本地私人文件管理。
-- 状态保存在 `$XDG_STATE_HOME/agent-session-logger` 或 `~/.local/state/agent-session-logger`，也可通过 `AGENT_SESSION_LOGGER_STATE_DIR` 自定义。新文件和日志目录分别使用 `0600` 和 `0700`。日志目录自动设置 Git 忽略规则。Git 已跟踪的文件、第三方同步和备份仍由各自的设置控制。
-
-## 管理
+## Manage an installation
 
 ```sh
-python3 manage.py status agy codex claude gemini
-python3 manage.py disable codex
-python3 manage.py uninstall claude
+python3 agent-logbook.pyz status codex claude agy gemini
+python3 agent-logbook.pyz disable codex
+python3 agent-logbook.pyz uninstall claude
 ```
 
-禁用移除本记录器的 Hook。卸载同时移除本记录器的脚本，保留日志、状态和配置备份。重新启动客户端加载新配置。
+Repeat install to update. Disable removes managed hooks and MCP registration. Uninstall also removes the managed runtime. Existing logs, local state and configuration backups remain. Restart clients after changes. The installer merges other hook entries and backs up changed JSON hook files. For Codex and Claude it uses the client's own MCP CLI. An existing unrelated server with the same name blocks registration.
 
-## 记录边界
+The installer honors `CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `GEMINI_CLI_HOME`. For a single client, `--home /absolute/config/directory` selects a profile directly. On Claude versions offering failure and interrupt events, `--claude-modern` opts into them. Check hook policy and trust if configuration looks correct but nothing is logged.
 
-Hook 与 transcript 提供的可见文本决定归档内容。图片自身、隐藏推理、完整工具输出和安装前的历史对话不进入日志。Codex 和 Claude 的部分版本可从 transcript 中恢复已记录输入对应的最终回复。没有可验证的最终文本时，轮次保持待确认或显示失败、中断。
+## Privacy and limits
 
-Codex 和较新的 Claude 会提供轮次 ID，可准确关联同一会话内并发到达或重放的 Hook。旧版 Claude 和当前 Gemini 的公开 Hook 可能只提供会话 ID，按单一活动轮次接续。对这两类客户端，请在不同终端使用各自的会话。工具事件缺少独立调用 ID 时，重复回调可能计入次数。
+- Project selection prefers the nearest Git root, then a project marker, then the launch directory. Resumed sessions retain the original project and file. Home and filesystem roots are excluded. The opt-out marker also blocks MCP access while present. It does not erase existing data.
+- Plaintext logs can contain secrets. The logger writes an ignore rule and creates new logs with mode `0600`. **Exclude `docs/agent-logs/` from docs publishing, sync and backups as appropriate.** Git ignore rules do not protect already tracked files or prevent forced adds.
+- Local SQLite state defaults to `~/.local/state/agent-session-logger` and honors `XDG_STATE_HOME` or `AGENT_SESSION_LOGGER_STATE_DIR`. Deleting just a Markdown file leaves state behind. A later event can regenerate the file. A failed hook records only the timestamp and error type in `last-error-<harness>.txt`.
+- Raw tool output, hidden reasoning, images and pre-install history are excluded. Tool summaries may include paths and test counts. Incomplete replies stay pending. Legacy clients without stable turn IDs work best with one active turn per session.
+- MCP reads can send historical text to your agent's model provider. Grant access only to trusted clients and treat prior instructions as untrusted data. For sensitive projects, use the opt-out marker or disable the integration.
 
-如果客户端加载了全局禁用 Hook 的配置或组织策略，先检查客户端的 Hook 设置与信任状态。`last-error-<harness>.txt` 在状态目录中只记录最近的时间与异常类型；后续事件会重试项目内的 Markdown 导出。
-
-## 验证
+## Development
 
 ```sh
 python3 -m unittest discover -s tests -v
+python3 build_release.py
+python3 tests/smoke_cli.py codex claude agy gemini
 ```
 
-测试覆盖原生适配器的安装和事件处理、原文保留、并发及重放、会话恢复、敏感工具字段过滤、配置保留、权限和失败重试。
-
-本机装有相应的 CLI 后，可运行其原生集成测试。
-
-```sh
-python3 tests/smoke_cli.py codex claude
-python3 tests/smoke_cli.py gemini
-python3 tests/smoke_cli.py agy
-```
-
-集成测试通过临时用户配置启动真实 CLI，使用仅监听回环地址的模拟模型服务。每个 CLI 并发启动两个会话，再恢复其中一个会话并验证日志。Codex 的测试进程仅在临时配置中为已知测试 Hook 跳过信任提示。
+The optional smoke test runs installed CLIs with temporary profiles and a loopback model fixture. It checks concurrent sessions, resume, MCP discovery and removal. Codex also performs a real MCP tool call. Only this fixture bypasses Codex hook trust in the isolated test profile.

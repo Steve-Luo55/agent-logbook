@@ -20,6 +20,8 @@ import unicodedata
 from uuid import uuid4
 
 
+VERSION = "0.1.0"
+OPT_OUT = ".agent-logbook-off"
 NATIVE_EVENTS = {
     "agy": ("SessionStart", "PreInvocation", "PostToolUse", "Stop"),
     "codex": ("SessionStart", "UserPromptSubmit", "PostToolUse", "Stop", "Interrupt", "SessionEnd"),
@@ -95,8 +97,8 @@ def atomic_write(path, content):
         raise ValueError("Symlink destination")
     fd, temporary = tempfile.mkstemp(prefix=".agent-log-", dir=path.parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write(content)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content.encode("utf-8") if isinstance(content, str) else content)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
@@ -134,6 +136,10 @@ def project_root(cwd):
     return path
 
 
+def opted_out(root):
+    return os.path.lexists(Path(root) / OPT_OUT)
+
+
 def meta(db, key, default=None):
     row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
     return json.loads(row[0]) if row else default
@@ -166,7 +172,7 @@ def tool_summary(name, arguments, response, status, exit_code):
     name = safe_label(name) or "Tool"
     arguments = mapping(arguments)
     label = name
-    shell = arguments.get("command")
+    shell = arguments.get("command") or arguments.get("cmd")
     test = False
     if name in SHELL_TOOLS and isinstance(shell, str):
         match = TEST_ACTION.match(shell[:300])
@@ -616,6 +622,16 @@ def record(event, state=None, native=None):
     transcript = agy_transcript(event, session) if native == "agy" else None
     if native == "agy" and transcript is None:
         return None
+    # Skip before creating a state directory on the first event. The stored
+    # project is checked too in case the session is resumed from another cwd.
+    cwd = event.get("cwd")
+    if isinstance(cwd, str) and Path(cwd).is_absolute() and Path(cwd).is_dir():
+        try:
+            current = project_root(cwd)
+        except ValueError:
+            current = None
+        if current and opted_out(current):
+            return None
     base = safe_dir(Path(state) if state is not None else data_home())
     with file_lock(base / (key + ".lock")):
         dbpath = base / (key + ".sqlite3")
@@ -632,6 +648,8 @@ def record(event, state=None, native=None):
                 if root is None:
                     set_meta(db, "root", str(project_root(event.get("cwd"))))
                     set_meta(db, "started", timestamp(event.get("timestamp")))
+                if root is not None and opted_out(root):
+                    return None
                 if native == "claude" and event["hook_event_name"] in {"SessionStart", "UserPromptSubmit"}:
                     recover_finals(db, harness, session, event.get("transcript_path"),
                                    startup=event["hook_event_name"] == "SessionStart")
